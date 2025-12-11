@@ -102,3 +102,15 @@ Start-Process -NoNewWindow -FilePath php -ArgumentList "worker.php" -WorkingDire
 - Uploaded CSV files are stored in `storage/jobs/` — secure this directory.
 
 ---
+
+Read the rest of the README inside the package for step-by-step commands and examples.
+
+
+## Chunking and step-by-step processing
+
+This release adds CSV chunking support: the upload handler now splits large CSV files into smaller chunk files (default 100,000 rows per chunk) stored in `storage/chunks/<job_uid>/`. The worker can run in two modes:
+
+- `continuous` (default): the worker processes all chunks of a job sequentially in a single run.
+- `step` mode: the worker processes exactly one chunk for a job and exits — useful for controlled, step-by-step execution and monitoring. Use `php worker.php step` or `scripts/start-worker-step.sh` to run in step mode.
+
+After each chunk is processed, per-chunk output CSVs and logs are written to `storage/outputs/` and `storage/logs/` respectively; progress is also written to `storage/chunks/<job_uid>/progress.json`.

@@ -30,6 +30,17 @@ class JobQueue {
         }
     }
 
+    public function getJobById($id){
+        $stmt = $this->pdo->prepare("SELECT * FROM import_jobs WHERE id=:id LIMIT 1");
+        $stmt->execute([':id'=>$id]);
+        return $stmt->fetch(\PDO::FETCH_ASSOC);
+    }
+
+    public function updateJobOptions($id, array $options){
+        $stmt = $this->pdo->prepare("UPDATE import_jobs SET options = :opts WHERE id = :id");
+        $stmt->execute([':opts' => json_encode($options), ':id'=>$id]);
+    }
+
     public function markCompleted($id, $logs = ''){
         $stmt = $this->pdo->prepare('UPDATE import_jobs SET status="completed", finished_at=NOW(), logs=:logs WHERE id=:id');
         $stmt->execute([':id'=>$id, ':logs'=>$logs]);

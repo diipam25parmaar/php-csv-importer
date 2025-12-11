@@ -24,7 +24,155 @@ class Importer {
         if(!is_dir($this->outputDir)) mkdir($this->outputDir, 0777, true);
     }
 
+    /**
+     * Process a single full-job (legacy single CSV) - kept for backward compatibility.
+     */
     public function process($job){
+        // if job has chunk info, prefer chunked processing
+        $opts = json_decode($job['options'] ?? '{}', true) ?: [];
+        if(isset($opts['chunks_dir']) && isset($opts['chunks_count']) && $opts['chunks_count'] > 0){
+            // process all chunks sequentially (legacy call)
+            return $this->processChunksSequential($job, $opts);
+        }
+        // legacy single-file processing retained (not chunked)
+        return $this->processWholeFile($job);
+    }
+
+    /**
+     * Process all chunks sequentially.
+     */
+    public function processChunksSequential($job, $opts){
+        $chunksDir = $opts['chunks_dir'];
+        $chunksCount = (int)$opts['chunks_count'];
+        $current = isset($opts['current_chunk']) ? (int)$opts['current_chunk'] : 0;
+
+        $totalImported = 0; $totalFailed = 0;
+        for($i = $current+1; $i <= $chunksCount; $i++){
+            $chunkFile = rtrim($chunksDir, '/') . '/chunk_' . $i . '.csv';
+            if(!file_exists($chunkFile)) continue;
+            $res = $this->processChunkFile($chunkFile, $job, $i);
+            $totalImported += $res['imported'];
+            $totalFailed += $res['failed'];
+            // update progress by writing to a progress file alongside chunks
+            file_put_contents($chunksDir . '/progress.json', json_encode(['last_processed_chunk'=>$i,'imported'=>$totalImported,'failed'=>$totalFailed]));
+        }
+        return ['imported'=>$totalImported,'failed'=>$totalFailed];
+    }
+
+    /**
+     * Process next single chunk only - used for step-mode worker.
+     * Returns array with keys: completed (bool), imported, failed, chunkIndex
+     */
+    public function processNextChunk($job){
+        $opts = json_decode($job['options'] ?? '{}', true) ?: [];
+        if(!isset($opts['chunks_dir']) || !isset($opts['chunks_count'])){
+            // no chunks - fallback to whole file
+            $res = $this->processWholeFile($job);
+            return ['completed'=>true,'imported'=>$res['imported'],'failed'=>$res['failed'],'chunkIndex'=>0];
+        }
+        $chunksDir = $opts['chunks_dir'];
+        $chunksCount = (int)$opts['chunks_count'];
+        $current = isset($opts['current_chunk']) ? (int)$opts['current_chunk'] : 0;
+        $next = $current + 1;
+        if($next > $chunksCount) return ['completed'=>true,'imported'=>0,'failed'=>0,'chunkIndex'=>null];
+        $chunkFile = rtrim($chunksDir, '/') . '/chunk_' . $next . '.csv';
+        if(!file_exists($chunkFile)) {
+            return ['completed'=>false,'imported'=>0,'failed'=>0,'chunkIndex'=>$next];
+        }
+        $res = $this->processChunkFile($chunkFile, $job, $next);
+        return ['completed'=>($next >= $chunksCount),'imported'=>$res['imported'],'failed'=>$res['failed'],'chunkIndex'=>$next];
+    }
+
+    /**
+     * Process a chunk CSV file and insert rows in batches, return counts and write outputs.
+     */
+    public function processChunkFile($chunkFile, $job, $chunkIndex){
+        $opts = json_decode($job['options'] ?? '{}', true) ?: [];
+        $omit = isset($opts['omit_columns']) ? $opts['omit_columns'] : [];
+        $batchSize = isset($opts['batch_size']) ? (int)$opts['batch_size'] : $this->batchSize;
+
+        $successFile = $this->outputDir . "/ImportedRecords_{$job['id']}_chunk_{$chunkIndex}.csv";
+        $failedFile = $this->outputDir . "/FailedRecords_{$job['id']}_chunk_{$chunkIndex}.csv";
+        $logFile = $this->logDir . "/import_{$job['id']}_chunk_{$chunkIndex}.log";
+
+        $fhSuccess = fopen($successFile, 'w');
+        $fhFailed = fopen($failedFile, 'w');
+        $log = fopen($logFile, 'a');
+
+        try{
+            $spl = new \SplFileObject($chunkFile);
+            $spl->setFlags(\SplFileObject::READ_CSV);
+            $spl->setCsvControl($this->delimiter, $this->enclosure, $this->escape);
+
+            $header = null;
+            $rowCount = 0;
+            $importedCount = 0;
+            $failedCount = 0;
+            $batch = [];
+            $columns = [];
+
+            foreach ($spl as $row){
+                if($row === [null] || $row === false) continue; // skip empty lines
+                if(!$header){
+                    $header = $row;
+                    foreach($header as $i => $col){
+                        if(in_array($col, $omit)) continue;
+                        $columns[] = $col;
+                    }
+                    fputcsv($fhSuccess, $columns);
+                    fputcsv($fhFailed, array_merge($columns, ['_error']));
+                    continue;
+                }
+
+                $rowCount++;
+                $assoc = [];
+                foreach($header as $i => $col){
+                    if(in_array($col, $omit)) continue;
+                    $assoc[$col] = isset($row[$i]) ? $row[$i] : null;
+                }
+
+                $allEmpty = true;
+                foreach($assoc as $v) if($v !== null && $v !== '') { $allEmpty = false; break; }
+                if($allEmpty){
+                    $failedCount++;
+                    fputcsv($fhFailed, array_merge(array_values($assoc), ['empty_row']));
+                    continue;
+                }
+
+                $batch[] = $assoc;
+                if(count($batch) >= $batchSize){
+                    list($ins,$fail) = $this->insertBatch($batch, $columns);
+                    $importedCount += $ins;
+                    $failedCount += $fail;
+                    foreach($batch as $r){ fputcsv($fhSuccess, array_values($r)); }
+                    $batch = [];
+                }
+            }
+
+            if(count($batch)){
+                list($ins,$fail) = $this->insertBatch($batch, $columns);
+                $importedCount += $ins;
+                $failedCount += $fail;
+                foreach($batch as $r){ fputcsv($fhSuccess, array_values($r)); }
+            }
+
+            fwrite($log, "Chunk {$chunkIndex} Imported: {$importedCount}, Failed: {$failedCount}, RowsProcessed: {$rowCount}\n");
+
+            fclose($fhSuccess);
+            fclose($fhFailed);
+            fclose($log);
+            return ['imported'=>$importedCount,'failed'=>$failedCount,'total'=>$rowCount,'success_file'=>$successFile,'failed_file'=>$failedFile, 'log'=>$logFile];
+        }catch(\Exception $e){
+            fwrite($log, "Exception: " . $e->getMessage() . "\n");
+            fclose($fhSuccess);
+            fclose($fhFailed);
+            fclose($log);
+            throw $e;
+        }
+    }
+
+    // legacy whole-file support
+    protected function processWholeFile($job){
         $file = $job['file_path'];
         $opts = json_decode($job['options'] ?? '{}', true) ?: [];
         $omit = isset($opts['omit_columns']) ? $opts['omit_columns'] : [];
@@ -49,30 +197,26 @@ class Importer {
             $failedCount = 0;
             $batch = [];
             foreach ($spl as $row){
-                if($row === [null] || $row === false) continue; // skip empty lines
+                if($row === [null] || $row === false) continue;
                 if(!$header){
                     $header = $row;
-                    // filter out omitted columns at header stage
                     $columns = [];
                     foreach($header as $i => $col){
                         if(in_array($col, $omit)) continue;
                         $columns[] = $col;
                     }
-                    // write headers to success/failed CSVs
                     fputcsv($fhSuccess, $columns);
                     fputcsv($fhFailed, array_merge($columns, ['_error']));
                     continue;
                 }
 
                 $rowCount++;
-                // map to associative
                 $assoc = [];
                 foreach($header as $i => $col){
                     if(in_array($col, $omit)) continue;
                     $assoc[$col] = isset($row[$i]) ? $row[$i] : null;
                 }
 
-                // validate - simple example: skip rows where all fields empty
                 $allEmpty = true;
                 foreach($assoc as $v) if($v !== null && $v !== '') { $allEmpty = false; break; }
                 if($allEmpty){
@@ -87,13 +231,11 @@ class Importer {
                     list($ins,$fail) = $this->insertBatch($batch, $columns);
                     $importedCount += $ins;
                     $failedCount += $fail;
-                    // write successes to file
                     foreach($batch as $r){ fputcsv($fhSuccess, array_values($r)); }
                     $batch = [];
                 }
             }
 
-            // remaining
             if(count($batch)){
                 list($ins,$fail) = $this->insertBatch($batch, $columns);
                 $importedCount += $ins;
@@ -107,7 +249,6 @@ class Importer {
             fclose($fhFailed);
             fclose($log);
             return ['imported'=>$importedCount,'failed'=>$failedCount,'total'=>$rowCount,'success_file'=>$successFile,'failed_file'=>$failedFile, 'log'=>$logFile];
-
         }catch(\Exception $e){
             fwrite($log, "Exception: " . $e->getMessage() . "\n");
             fclose($fhSuccess);
@@ -139,7 +280,6 @@ class Importer {
             return [$count, 0];
         }catch(\PDOException $e){
             $this->pdo->rollBack();
-            // fallback: insert rows one by one to capture failures
             $ins = 0; $fail = 0;
             foreach($rows as $r){
                 try{

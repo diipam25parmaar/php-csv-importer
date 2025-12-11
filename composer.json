@@ -1,0 +1,11 @@
+{
+  "name": "vendor/php-csv-importer",
+  "description": "Framework-agnostic CSV importer package with background worker, streaming parser, and UI for customization.",
+  "type": "library",
+  "require": {
+    "php": ">=7.2"
+  },
+  "autoload": {
+    "psr-4": { "CsvImporter\\": "src/" }
+  }
+}
